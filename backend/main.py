@@ -1,23 +1,31 @@
+import html
+import json
 import os
+from pathlib import Path
 from typing import Optional
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
 
-from ai_agent import analyze_service_query
+from ai_agent import analyze_review_text, analyze_service_query, check_quote_fairness, get_gemini_api_key
 from database import get_conn, init_db
 
 load_dotenv()
 init_db()
 
-app = FastAPI(title="Kriplo Prototype API", version="0.1.0")
+UPLOADS_DIR = Path(__file__).parent / "uploads"
+UPLOADS_DIR.mkdir(exist_ok=True)
 
-origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+app = FastAPI(title="Kriplo Prototype API", version="0.3.0")
+
+origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins if origins != ["*"] else ["*"],
+    allow_origins=origins or ["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -29,6 +37,26 @@ class AssistRequest(BaseModel):
     city: str = "Nashik"
 
 
+class QuoteCheckRequest(BaseModel):
+    service_key: str
+    quoted_price: int
+
+
+class ProviderCreate(BaseModel):
+    name: str
+    category: str
+    role: str
+    city: str = "Nashik"
+    tier: int = 2
+    price_min: int = 400
+    price_max: int = 700
+    price_unit: str = "job"
+
+
+class OnlineToggle(BaseModel):
+    online: bool
+
+
 class BookingCreate(BaseModel):
     customer_name: str
     customer_phone: str
@@ -38,11 +66,22 @@ class BookingCreate(BaseModel):
 
 
 class BookingStatusUpdate(BaseModel):
-    status: str  # accepted | declined | completed
+    status: str
+
+
+class ReviewCreate(BaseModel):
+    provider_id: int
+    customer_name: str
+    rating: int
+    comment: str
 
 
 class VerifyUpdate(BaseModel):
-    verified_status: str  # approved | rejected
+    verified_status: str
+
+
+class ReviewModerate(BaseModel):
+    status: str
 
 
 def _rank_score(p: dict) -> float:
@@ -50,20 +89,39 @@ def _rank_score(p: dict) -> float:
         (p["rating"] * 12)
         + (p["completion_rate"] * 0.25)
         + (p["tier"] * 6)
+        + (5 if p["online"] else -10)
         - (p["distance_km"] * 2.5),
         2,
     )
 
 
+def _hydrate_provider(r: dict) -> dict:
+    try:
+        r["documents"] = json.loads(r.get("documents_json") or "[]")
+    except Exception:
+        r["documents"] = []
+    r["composite_score"] = _rank_score(r)
+    return r
+
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "kriplo-prototype-api"}
+    key = get_gemini_api_key()
+    return {
+        "status": "ok",
+        "service": "kriplo-prototype-api",
+        "gemini_ready": bool(key),
+        "key_prefix": (key[:4] + "...") if key else "none",
+    }
 
 
 @app.get("/api/providers")
 def list_providers(
     category: Optional[str] = None,
     min_tier: int = 0,
+    city: Optional[str] = None,
+    sort_by: str = "score",
+    search: Optional[str] = None,
     include_pending: bool = False,
 ):
     conn = get_conn()
@@ -75,46 +133,209 @@ def list_providers(
     if category and category != "all":
         sql += " AND category = ?"
         params.append(category)
-    rows = [dict(r) for r in cur.execute(sql, params).fetchall()]
+    if city and city != "all":
+        sql += " AND city = ?"
+        params.append(city)
+    rows = [_hydrate_provider(dict(r)) for r in cur.execute(sql, params).fetchall()]
     conn.close()
 
-    for r in rows:
-        r["composite_score"] = _rank_score(r)
-    rows.sort(key=lambda x: x["composite_score"], reverse=True)
+    if search and search.strip():
+        q = search.strip().lower()
+        rows = [
+            r for r in rows
+            if q in r["name"].lower() or q in r["role"].lower() or q in r["city"].lower()
+        ]
+
+    if sort_by == "price_asc":
+        rows.sort(key=lambda x: x["price_min"])
+    elif sort_by == "price_desc":
+        rows.sort(key=lambda x: x["price_max"], reverse=True)
+    elif sort_by == "rating":
+        rows.sort(key=lambda x: x["rating"], reverse=True)
+    else:
+        rows.sort(key=lambda x: x["composite_score"], reverse=True)
     return {"providers": rows}
+
+
+@app.post("/api/providers")
+def register_provider(payload: ProviderCreate):
+    tier_labels = {
+        1: "Tier 1 (ID + Address)",
+        2: "Tier 2 (ID + Skill Proof)",
+        3: "Tier 3 (Police + Care Cert)",
+    }
+    docs = [
+        {"title": "Government ID (Aadhaar Masked)", "doc_type": "ID Proof", "id_no": "UPLOADED-PENDING", "file_url": ""},
+        {"title": f"Skill / Credential Proof ({payload.role})", "doc_type": f"Tier {payload.tier} Proof", "id_no": "UPLOADED-PENDING", "file_url": ""},
+    ]
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO providers (
+            name, category, role, city, tier, tier_label,
+            price_min, price_max, price_unit, verified_status, online, ai_summary, documents_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 1, ?, ?)
+        """,
+        (
+            payload.name,
+            payload.category,
+            payload.role,
+            payload.city,
+            payload.tier,
+            tier_labels.get(payload.tier, "Tier 2 (ID + Skill Proof)"),
+            payload.price_min,
+            payload.price_max,
+            payload.price_unit,
+            f"Newly registered {payload.role} in {payload.city}; awaiting Admin Tier {payload.tier} approval.",
+            json.dumps(docs),
+        ),
+    )
+    pid = cur.lastrowid
+    conn.commit()
+    row = _hydrate_provider(dict(cur.execute("SELECT * FROM providers WHERE id=?", (pid,)).fetchone()))
+    conn.close()
+    return {"provider": row}
+
+
+@app.post("/api/providers/{provider_id}/upload-doc")
+async def upload_provider_doc(provider_id: int, doc_title: str = "Uploaded Document", file: UploadFile = File(...)):
+    conn = get_conn()
+    cur = conn.cursor()
+    prov = cur.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()
+    if not prov:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    safe_name = f"prov_{provider_id}_{Path(file.filename or 'doc.png').name}"
+    dest = UPLOADS_DIR / safe_name
+    content = await file.read()
+    dest.write_bytes(content)
+
+    docs = json.loads(prov["documents_json"] or "[]")
+    docs.append({
+        "title": doc_title or safe_name,
+        "doc_type": "Uploaded File",
+        "id_no": safe_name,
+        "file_url": f"/api/uploads/{safe_name}",
+    })
+    cur.execute("UPDATE providers SET documents_json=? WHERE id=?", (json.dumps(docs), provider_id))
+    conn.commit()
+    conn.close()
+    return {"status": "uploaded", "file_url": f"/api/uploads/{safe_name}"}
+
+
+@app.get("/api/uploads/{filename}")
+def serve_uploaded_file(filename: str):
+    target = UPLOADS_DIR / Path(filename).name
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(target)
+
+
+@app.get("/api/documents/{provider_id}/{doc_index}")
+def render_sample_document_svg(provider_id: int, doc_index: int):
+    conn = get_conn()
+    prov = conn.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()
+    conn.close()
+    if not prov:
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    docs = json.loads(prov["documents_json"] or "[]")
+    if doc_index < 0 or doc_index >= len(docs):
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    doc = docs[doc_index]
+    if doc.get("file_url"):
+        fname = Path(doc["file_url"]).name
+        target = UPLOADS_DIR / fname
+        if target.exists():
+            return FileResponse(target)
+
+    p_name = html.escape(prov["name"])
+    p_role = html.escape(prov["role"])
+    p_city = html.escape(prov["city"])
+    d_title = html.escape(doc.get("title", "Verification Document"))
+    d_type = html.escape(doc.get("doc_type", "KYC Proof"))
+    d_id = html.escape(doc.get("id_no", "VER-2026"))
+    tier_str = f"TIER {prov['tier']} VERIFICATION RECORD"
+
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="680" height="410" viewBox="0 0 680 410">
+      <rect width="680" height="410" rx="18" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="2"/>
+      <rect x="0" y="0" width="680" height="74" rx="18" fill="#0F2942"/>
+      <rect x="0" y="50" width="680" height="24" fill="#0F2942"/>
+      <text x="32" y="34" font-family="Arial, sans-serif" font-size="13" font-weight="bold" fill="#5EEAD4" letter-spacing="1.5">{tier_str}</text>
+      <text x="32" y="58" font-family="Arial, sans-serif" font-size="20" font-weight="bold" fill="#FFFFFF">{d_title}</text>
+      <rect x="32" y="98" width="112" height="128" rx="12" fill="#E2E8F0" stroke="#94A3B8" stroke-dasharray="4 3"/>
+      <circle cx="88" cy="144" r="22" fill="#94A3B8"/>
+      <path d="M56 204 C56 178 120 178 120 204" fill="#94A3B8"/>
+      <text x="168" y="122" font-family="Arial, sans-serif" font-size="12" fill="#64748B">APPLICANT / PROVIDER NAME</text>
+      <text x="168" y="146" font-family="Arial, sans-serif" font-size="20" font-weight="bold" fill="#0F172A">{p_name}</text>
+      <text x="168" y="176" font-family="Arial, sans-serif" font-size="12" fill="#64748B">SERVICE SPECIALTY &amp; CITY</text>
+      <text x="168" y="198" font-family="Arial, sans-serif" font-size="15" font-weight="600" fill="#1E293B">{p_role} ({p_city})</text>
+      <rect x="32" y="250" width="616" height="76" rx="12" fill="#FFFFFF" stroke="#E2E8F0"/>
+      <text x="52" y="278" font-family="Arial, sans-serif" font-size="11" fill="#64748B">DOCUMENT TYPE</text>
+      <text x="52" y="302" font-family="Arial, sans-serif" font-size="15" font-weight="bold" fill="#0F2942">{d_type}</text>
+      <text x="340" y="278" font-family="Arial, sans-serif" font-size="11" fill="#64748B">REFERENCE / CERTIFICATE NO.</text>
+      <text x="340" y="302" font-family="monospace" font-size="15" font-weight="bold" fill="#0D9488">{d_id}</text>
+      <rect x="32" y="346" width="210" height="36" rx="18" fill="#CCFBF1"/>
+      <text x="52" y="369" font-family="Arial, sans-serif" font-size="12" font-weight="bold" fill="#0F766E">✓ DIGITAL HASH VERIFIED</text>
+      <text x="430" y="369" font-family="Arial, sans-serif" font-size="11" fill="#94A3B8">Kriplo Prototype · Sample Doc</text>
+    </svg>"""
+    return Response(content=svg, media_type="image/svg+xml")
+
+
+@app.patch("/api/providers/{provider_id}/online")
+def toggle_online(provider_id: int, payload: OnlineToggle):
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("UPDATE providers SET online=? WHERE id=?", (1 if payload.online else 0, provider_id))
+    if cur.rowcount == 0:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Provider not found")
+    conn.commit()
+    row = _hydrate_provider(dict(cur.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()))
+    conn.close()
+    return {"provider": row}
 
 
 @app.post("/api/ai/assist")
 async def ai_assist(req: AssistRequest):
     analysis = await analyze_service_query(req.query, req.city)
+    conn = get_conn()
+    conn.execute(
+        "INSERT INTO ai_logs (query, branch, severity, source) VALUES (?, ?, ?, ?)",
+        (req.query, analysis.get("branch", "unknown"), analysis.get("severity", "Standard"), analysis.get("source", "unknown")),
+    )
+    conn.commit()
+
     matched = []
     if analysis.get("is_service_query") and not analysis.get("safety_alert"):
         cat = analysis.get("category", "repair")
         req_tier = int(analysis.get("required_tier", 1))
-        conn = get_conn()
         rows = [
-            dict(r)
+            _hydrate_provider(dict(r))
             for r in conn.execute(
                 "SELECT * FROM providers WHERE verified_status='approved' AND category=? AND tier>=?",
                 (cat, req_tier),
             ).fetchall()
         ]
-        conn.close()
-        for r in rows:
-            r["composite_score"] = _rank_score(r)
         rows.sort(key=lambda x: x["composite_score"], reverse=True)
-        matched = rows[:4]
+        matched = rows[:6]
 
+    conn.close()
     return {"analysis": analysis, "matched_providers": matched}
+
+
+@app.post("/api/ai/check-quote")
+def check_quote(req: QuoteCheckRequest):
+    return check_quote_fairness(req.service_key, req.quoted_price)
 
 
 @app.get("/api/bookings")
 def list_bookings():
     conn = get_conn()
-    rows = [
-        dict(r)
-        for r in conn.execute("SELECT * FROM bookings ORDER BY id DESC").fetchall()
-    ]
+    rows = [dict(r) for r in conn.execute("SELECT * FROM bookings ORDER BY id DESC").fetchall()]
     conn.close()
     return {"bookings": rows}
 
@@ -167,20 +388,95 @@ def update_booking(booking_id: int, payload: BookingStatusUpdate):
     return {"booking": row}
 
 
+@app.get("/api/reviews")
+def list_reviews(status: Optional[str] = None):
+    conn = get_conn()
+    if status:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM reviews WHERE status=? ORDER BY id DESC", (status,)).fetchall()]
+    else:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM reviews WHERE status != 'removed' ORDER BY id DESC").fetchall()]
+    conn.close()
+    return {"reviews": rows}
+
+
+@app.post("/api/reviews")
+def create_review(payload: ReviewCreate):
+    conn = get_conn()
+    cur = conn.cursor()
+    prov = cur.execute("SELECT * FROM providers WHERE id=?", (payload.provider_id,)).fetchone()
+    if not prov:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Provider not found")
+
+    ai_rev = analyze_review_text(payload.comment, payload.rating)
+    cur.execute(
+        """
+        INSERT INTO reviews (
+            provider_id, provider_name, customer_name, rating, comment,
+            punctuality_sentiment, quality_sentiment, spam_score, status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            prov["id"],
+            prov["name"],
+            payload.customer_name,
+            payload.rating,
+            payload.comment,
+            ai_rev["punctuality_sentiment"],
+            ai_rev["quality_sentiment"],
+            ai_rev["spam_score"],
+            ai_rev["status"],
+        ),
+    )
+    rid = cur.lastrowid
+    conn.commit()
+    row = dict(cur.execute("SELECT * FROM reviews WHERE id=?", (rid,)).fetchone())
+    conn.close()
+    return {"review": row}
+
+
 @app.patch("/api/admin/providers/{provider_id}/verify")
 def verify_provider(provider_id: int, payload: VerifyUpdate):
     if payload.verified_status not in {"approved", "rejected"}:
         raise HTTPException(status_code=400, detail="Invalid verification status")
     conn = get_conn()
     cur = conn.cursor()
-    cur.execute(
-        "UPDATE providers SET verified_status=? WHERE id=?",
-        (payload.verified_status, provider_id),
-    )
+    cur.execute("UPDATE providers SET verified_status=? WHERE id=?", (payload.verified_status, provider_id))
     if cur.rowcount == 0:
         conn.close()
         raise HTTPException(status_code=404, detail="Provider not found")
     conn.commit()
-    row = dict(cur.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone())
+    row = _hydrate_provider(dict(cur.execute("SELECT * FROM providers WHERE id=?", (provider_id,)).fetchone()))
     conn.close()
     return {"provider": row}
+
+
+@app.patch("/api/admin/reviews/{review_id}/moderate")
+def moderate_review(review_id: int, payload: ReviewModerate):
+    if payload.status not in {"published", "removed"}:
+        raise HTTPException(status_code=400, detail="Invalid status")
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("UPDATE reviews SET status=? WHERE id=?", (payload.status, review_id))
+    if cur.rowcount == 0:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Review not found")
+    conn.commit()
+    row = dict(cur.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone())
+    conn.close()
+    return {"review": row}
+
+
+@app.get("/api/admin/stats")
+def admin_stats():
+    conn = get_conn()
+    cur = conn.cursor()
+    stats = {
+        "total_providers": cur.execute("SELECT COUNT(*) FROM providers WHERE verified_status='approved'").fetchone()[0],
+        "pending_verifications": cur.execute("SELECT COUNT(*) FROM providers WHERE verified_status='pending'").fetchone()[0],
+        "total_bookings": cur.execute("SELECT COUNT(*) FROM bookings").fetchone()[0],
+        "flagged_reviews": cur.execute("SELECT COUNT(*) FROM reviews WHERE status='flagged'").fetchone()[0],
+        "ai_queries": cur.execute("SELECT COUNT(*) FROM ai_logs").fetchone()[0],
+    }
+    conn.close()
+    return stats

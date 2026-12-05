@@ -1,5 +1,12 @@
 export const API_URL =
-  process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
+
+export interface ProviderDoc {
+  title: string;
+  doc_type: string;
+  id_no: string;
+  file_url?: string;
+}
 
 export interface Provider {
   id: number;
@@ -17,7 +24,9 @@ export interface Provider {
   price_max: number;
   price_unit: string;
   verified_status: string;
+  online: number;
   ai_summary: string;
+  documents: ProviderDoc[];
   composite_score?: number;
 }
 
@@ -31,10 +40,22 @@ export interface AIAnalysis {
   title: string;
   summary: string;
   steps: string[];
+  youtube_url?: string;
   fair_price_min: number;
   fair_price_max: number;
   price_unit: string;
   source?: string;
+}
+
+export interface QuoteResult {
+  service_label: string;
+  quoted_price: number;
+  fair_min: number;
+  fair_max: number;
+  unit: string;
+  verdict: string;
+  level: "fair" | "caution" | "overcharged";
+  message: string;
 }
 
 export interface Booking {
@@ -50,6 +71,25 @@ export interface Booking {
   created_at: string;
 }
 
+export interface Review {
+  id: number;
+  provider_id: number;
+  provider_name: string;
+  customer_name: string;
+  rating: number;
+  comment: string;
+  punctuality_sentiment: string;
+  quality_sentiment: string;
+  spam_score: number;
+  status: string;
+}
+
+export async function checkHealth() {
+  const res = await fetch(`${API_URL}/api/health`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Backend offline");
+  return res.json() as Promise<{ status: string; gemini_ready: boolean; key_prefix: string }>;
+}
+
 export async function askKriploAI(query: string, city: string) {
   const res = await fetch(`${API_URL}/api/ai/assist`, {
     method: "POST",
@@ -60,15 +100,75 @@ export async function askKriploAI(query: string, city: string) {
   return res.json() as Promise<{ analysis: AIAnalysis; matched_providers: Provider[] }>;
 }
 
-export async function fetchProviders(category = "all", minTier = 0, includePending = false) {
+export async function checkQuote(service_key: string, quoted_price: number) {
+  const res = await fetch(`${API_URL}/api/ai/check-quote`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ service_key, quoted_price }),
+  });
+  if (!res.ok) throw new Error("Quote check failed");
+  return res.json() as Promise<QuoteResult>;
+}
+
+export async function fetchProviders(
+  category = "all",
+  minTier = 0,
+  includePending = false,
+  search = "",
+  city = "all",
+  sortBy = "score"
+) {
   const params = new URLSearchParams({
     category,
     min_tier: String(minTier),
     include_pending: String(includePending),
+    search,
+    city,
+    sort_by: sortBy,
   });
   const res = await fetch(`${API_URL}/api/providers?${params.toString()}`, { cache: "no-store" });
   if (!res.ok) throw new Error("Failed to load providers");
   return res.json() as Promise<{ providers: Provider[] }>;
+}
+
+export async function registerProvider(payload: {
+  name: string;
+  category: string;
+  role: string;
+  city: string;
+  tier: number;
+  price_min: number;
+  price_max: number;
+  price_unit: string;
+}) {
+  const res = await fetch(`${API_URL}/api/providers`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("Registration failed");
+  return res.json() as Promise<{ provider: Provider }>;
+}
+
+export async function uploadProviderDoc(providerId: number, file: File, docTitle: string) {
+  const form = new FormData();
+  form.append("file", file);
+  const res = await fetch(
+    `${API_URL}/api/providers/${providerId}/upload-doc?doc_title=${encodeURIComponent(docTitle)}`,
+    { method: "POST", body: form }
+  );
+  if (!res.ok) throw new Error("Document upload failed");
+  return res.json();
+}
+
+export async function toggleProviderOnline(id: number, online: boolean) {
+  const res = await fetch(`${API_URL}/api/providers/${id}/online`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ online }),
+  });
+  if (!res.ok) throw new Error("Failed to toggle online");
+  return res.json();
 }
 
 export async function createBooking(payload: {
@@ -93,7 +193,7 @@ export async function fetchBookings() {
   return res.json() as Promise<{ bookings: Booking[] }>;
 }
 
-export async function updateBookingStatus(id: number, status: "accepted" | "declined") {
+export async function updateBookingStatus(id: number, status: "accepted" | "declined" | "completed") {
   const res = await fetch(`${API_URL}/api/bookings/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
@@ -101,6 +201,28 @@ export async function updateBookingStatus(id: number, status: "accepted" | "decl
   });
   if (!res.ok) throw new Error("Failed to update booking");
   return res.json();
+}
+
+export async function fetchReviews(status?: string) {
+  const url = status ? `${API_URL}/api/reviews?status=${status}` : `${API_URL}/api/reviews`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load reviews");
+  return res.json() as Promise<{ reviews: Review[] }>;
+}
+
+export async function submitReview(payload: {
+  provider_id: number;
+  customer_name: string;
+  rating: number;
+  comment: string;
+}) {
+  const res = await fetch(`${API_URL}/api/reviews`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error("Failed to submit review");
+  return res.json() as Promise<{ review: Review }>;
 }
 
 export async function verifyProvider(id: number, verified_status: "approved" | "rejected") {
@@ -111,4 +233,26 @@ export async function verifyProvider(id: number, verified_status: "approved" | "
   });
   if (!res.ok) throw new Error("Failed to verify provider");
   return res.json();
+}
+
+export async function moderateReview(id: number, status: "published" | "removed") {
+  const res = await fetch(`${API_URL}/api/admin/reviews/${id}/moderate`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  if (!res.ok) throw new Error("Failed to moderate review");
+  return res.json();
+}
+
+export async function fetchAdminStats() {
+  const res = await fetch(`${API_URL}/api/admin/stats`, { cache: "no-store" });
+  if (!res.ok) throw new Error("Failed to load stats");
+  return res.json() as Promise<{
+    total_providers: number;
+    pending_verifications: number;
+    total_bookings: number;
+    flagged_reviews: number;
+    ai_queries: number;
+  }>;
 }
